@@ -17,6 +17,8 @@ import androidx.core.app.ActivityCompat
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import me.capcom.smsgateway.data.dao.MessagesDao
 import me.capcom.smsgateway.data.entities.Message
@@ -59,6 +61,16 @@ class MessagesService(
      * cannot install a delayed work between the snapshot read and the start call.
      */
     private val sendWorkerLock = Any()
+
+    /**
+     * Serializes the actual send of one message across workers. A replacement
+     * worker (ExistingWorkPolicy.REPLACE, issue #476) waits here until the
+     * in-flight send of the previous worker finishes, then skips the message
+     * via the state re-check in sendMessage() instead of sending it twice.
+     * Held per message only - never across the rate limit / work hours delays.
+     */
+    private val sendMutex = Mutex()
+
     val processingOrder
         get() = settings.processingOrder
 
@@ -212,48 +224,87 @@ class MessagesService(
                 Activity.RESULT_OK -> {
                     val pdu = intent.extras?.getByteArray("pdu")
                     val format = intent.getStringExtra("format")
-                    val message = if (format != null
-                        && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
-                    ) {
-                        SmsMessage.createFromPdu(pdu, format)
-                    } else {
-                        SmsMessage.createFromPdu(pdu)
-                    }
 
-                    val rawStatus = message.status
-                    val scAddress = message.serviceCenterAddress
-                    val status = if (format == "3gpp2") {
-                        rawStatus
-                    } else {
-                        rawStatus and 0x7F
-                    }
                     logsService.insert(
                         LogEntry.Priority.DEBUG,
                         MODULE_NAME,
-                        "Delivery report parsed",
+                        "Delivery report received",
                         mapOf(
-                            "format" to (format ?: "default(3gpp)"),
-                            "rawStatus" to rawStatus,
-                            "status" to status,
-                            "scAddress" to scAddress,
+                            "format" to format,
+                            "pduSize" to (pdu?.size ?: 0),
+                            "data" to intent.dataString,
                         )
                     )
 
-                    when {
-                        format == "3gpp2" -> when (rawStatus ushr 24 and 0x3) {
-                            0 -> ProcessingState.Delivered to (rawStatus ushr 16 and 0xFF).takeIf { it > 0 }
+                    val message = try {
+                        if (format != null
+                            && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                        ) {
+                            SmsMessage.createFromPdu(pdu, format)
+                        } else {
+                            SmsMessage.createFromPdu(pdu)
+                        }
+                    } catch (e: Throwable) {
+                        logsService.insert(
+                            LogEntry.Priority.WARN,
+                            MODULE_NAME,
+                            "Can't parse delivery report",
+                            mapOf(
+                                "format" to format,
+                                "pdu" to pdu?.joinToString("") { "%02x".format(it) },
+                                "error" to e.message,
+                            )
+                        )
+                        null
+                    }
+
+                    if (message == null) {
+                        logsService.insert(
+                            LogEntry.Priority.WARN,
+                            MODULE_NAME,
+                            "Delivery report has no parsable PDU, leaving recipient state unchanged",
+                            mapOf(
+                                "format" to format,
+                                "pdu" to pdu?.joinToString("") { "%02x".format(it) },
+                            )
+                        )
+                        return
+                    } else {
+                        val rawStatus = message.status
+                        val scAddress = message.serviceCenterAddress
+                        val status = if (format == "3gpp2") {
+                            rawStatus
+                        } else {
+                            rawStatus and 0x7F
+                        }
+                        logsService.insert(
+                            LogEntry.Priority.DEBUG,
+                            MODULE_NAME,
+                            "Delivery report parsed",
+                            mapOf(
+                                "format" to (format ?: "default(3gpp)"),
+                                "rawStatus" to rawStatus,
+                                "status" to status,
+                                "scAddress" to scAddress,
+                            )
+                        )
+
+                        when {
+                            format == "3gpp2" -> when (rawStatus ushr 24 and 0x3) {
+                                0 -> ProcessingState.Delivered to (rawStatus ushr 16 and 0xFF).takeIf { it > 0 }
+                                    ?.let { "Delivery result from SC $scAddress: $it" }
+
+                                1 -> return // SC will make more attempts
+                                else -> ProcessingState.Failed to
+                                    "Delivery result from SC $scAddress: ${rawStatus ushr 16 and 0xFF}"
+                            }
+
+                            status < 0b0100000 -> ProcessingState.Delivered to status.takeIf { it > 0 }
                                 ?.let { "Delivery result from SC $scAddress: $it" }
 
-                            1 -> return // SC will make more attempts
-                            else -> ProcessingState.Failed to
-                                "Delivery result from SC $scAddress: ${rawStatus ushr 16 and 0xFF}"
+                            status < 0b1000000 -> return // SC will make more attempts
+                            else -> ProcessingState.Failed to "Delivery result from SC $scAddress: $status"
                         }
-
-                        status < 0b0100000 -> ProcessingState.Delivered to status.takeIf { it > 0 }
-                            ?.let { "Delivery result from SC $scAddress: $it" }
-
-                        status < 0b1000000 -> return // SC will make more attempts
-                        else -> ProcessingState.Failed to "Delivery result from SC $scAddress: $status"
                     }
                 }
 
@@ -263,9 +314,35 @@ class MessagesService(
             else -> return
         }
 
-        val (id, phone) = intent.dataString?.split("|", limit = 2) ?: return
+        val parts = intent.dataString?.split("|", limit = 2)
+        if (parts == null || parts.size < 2) {
+            logsService.insert(
+                LogEntry.Priority.WARN,
+                MODULE_NAME,
+                "Can't correlate message state intent: malformed data",
+                mapOf(
+                    "action" to intent.action,
+                    "data" to intent.dataString,
+                )
+            )
+            return
+        }
+        val (id, phone) = parts
 
-        machine.transitionRecipient(id, phone, state, error)
+        try {
+            machine.transitionRecipient(id, phone, state, error)
+        } catch (e: IllegalArgumentException) {
+            logsService.insert(
+                LogEntry.Priority.WARN,
+                MODULE_NAME,
+                "Can't update message state: ${e.message}",
+                mapOf(
+                    "id" to id,
+                    "phone" to phone,
+                    "state" to state,
+                )
+            )
+        }
     }
 
     suspend fun truncateLog() {
@@ -298,7 +375,10 @@ class MessagesService(
                     continue
                 }
 
-                if (!withContext(NonCancellable) { sendMessage(message) }) {
+                val sent = sendMutex.withLock {
+                    withContext(NonCancellable) { sendMessage(message) }
+                }
+                if (!sent) {
                     // if message was not sent - don't need any delay before next message
                     continue
                 }
@@ -380,19 +460,22 @@ class MessagesService(
      * @return `true` if message was sent
      */
     private suspend fun sendMessage(request: StoredSendRequest): Boolean {
-        if (request.params.validUntil?.before(Date()) == true) {
-            machine.transitionRecipients(request.message.id, ProcessingState.Failed, "TTL expired")
-            return false
-        }
-
-        // Re-check state: message might have been cancelled while in queue
+        // Re-check state under the send mutex: while we waited for the slot,
+        // another worker may have already sent this message (REPLACE race,
+        // #476) or it may have been cancelled while in queue. A missing row is
+        // skipped too - there is nothing left to send or to transition.
         val currentState = dao.get(request.message.id)?.message?.state
-        if (currentState == ProcessingState.Cancelled) {
+        if (currentState != ProcessingState.Pending) {
             logsService.insert(
                 LogEntry.Priority.INFO,
                 MODULE_NAME,
-                "Skipping cancelled message ${request.message.id}",
+                "Skipping message ${request.message.id} in state $currentState",
             )
+            return false
+        }
+
+        if (request.params.validUntil?.before(Date()) == true) {
+            machine.transitionRecipients(request.message.id, ProcessingState.Failed, "TTL expired")
             return false
         }
 
@@ -597,6 +680,19 @@ class MessagesService(
                         PendingIntent.FLAG_MUTABLE
                     )
                 }
+
+                logsService.insert(
+                    LogEntry.Priority.DEBUG,
+                    MODULE_NAME,
+                    "Sending SMS",
+                    mapOf(
+                        "id" to id,
+                        "phone" to sourcePhoneNumber,
+                        "withDeliveryReport" to request.params.withDeliveryReport,
+                        "deliveryIntent" to (deliveredIntent != null),
+                        "simNumber" to simNumber,
+                    )
+                )
 
                 try {
                     val normalizedPhoneNumber = decryptAndNormalizePhone(
